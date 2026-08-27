@@ -309,6 +309,15 @@
             }
         };
 
+        // ✅ 購物金：找出真正對應的客人 key（忽略大小寫/前後空白差異，避免同一人被拆成兩筆資料）
+        const resolveCreditKey = (credits, name) => {
+            if (!name) return name;
+            if (credits[name]) return name;
+            const target = name.trim().toLowerCase();
+            const found = Object.keys(credits).find(k => k.trim().toLowerCase() === target);
+            return found || name;
+        };
+
         // ─── 主元件 ──────────────────────────────────────────────────
         const App = () => {
           const [user, setUser] = useState(null);
@@ -596,8 +605,8 @@
                 // ✅ 扣除購物金折抵
                 g.creditApplied = g.creditApplied || 0;
                 g.finalTotal = Math.max(0, baseTotal - g.promoDiscount - g.creditApplied);
-                // ✅ 餘額（即時）
-                g.creditBalance = storeCredits[g.name]?.balance || 0;
+                // ✅ 餘額（即時，忽略大小寫差異）
+                g.creditBalance = storeCredits[resolveCreditKey(storeCredits, g.name)]?.balance || 0;
             });
             return Object.values(groups).sort((a, b) => (b.date?.seconds || 0) - (a.date?.seconds || 0));
           }, [orders, storeConfig.freeShippingThreshold, storeConfig.shippingFee, storeCredits, promotion]);
@@ -900,7 +909,7 @@
 
           // ✅ 購物金：取得客人餘額（無則回傳 0）
           const getCreditBalance = (customerName) => {
-              return storeCredits[customerName]?.balance || 0;
+              return storeCredits[resolveCreditKey(storeCredits, customerName)]?.balance || 0;
           };
 
           // ✅ 揀貨單：執行列印（iframe 法，最可靠）
@@ -1253,7 +1262,9 @@
           // ✅ 購物金：新增/扣除購物金
           const adjustStoreCredit = async (customerName, delta, note = '') => {
               if (!customerName) return;
-              const current = storeCredits[customerName] || { balance: 0, history: [] };
+              // ✅ 若已有大小寫不同但同一人的資料，寫回同一筆，不要另外開一筆新的
+              const creditKey = resolveCreditKey(storeCredits, customerName);
+              const current = storeCredits[creditKey] || { balance: 0, history: [] };
               const newBalance = Math.max(0, (current.balance || 0) + delta); // 不允許負數
               const historyEntry = {
                   time: new Date().toISOString(),
@@ -1267,11 +1278,11 @@
               };
               if (user) {
                   await setDoc(
-                      doc(db, 'artifacts', appId, 'public', 'data', 'storeCredits', customerName),
+                      doc(db, 'artifacts', appId, 'public', 'data', 'storeCredits', creditKey),
                       newData
                   );
               } else {
-                  setStoreCredits(prev => ({ ...prev, [customerName]: newData }));
+                  setStoreCredits(prev => ({ ...prev, [creditKey]: newData }));
               }
               showMessage(`${customerName} 購物金 ${delta > 0 ? '+' : ''}${delta} (餘額 $${newBalance})`);
           };
@@ -1279,14 +1290,23 @@
           // ✅ 購物金：訂單結帳時使用
           const applyCreditToOrder = async (group, creditToUse) => {
               const balance = getCreditBalance(group.name);
-              const validCredit = Math.min(Math.max(0, Number(creditToUse) || 0), balance, group.itemTotal);
-              // 先扣購物金
-              if (validCredit > 0) {
-                  await adjustStoreCredit(group.name, -validCredit, `訂單折抵 (${formatDate(group.date)})`);
+              const prevApplied = group.creditApplied || 0;
+              // 最多折到「這筆訂單目前應付金額」，並把這筆訂單本來就已折抵的部分算回可用額度，
+              // 不然要把折抵金額往上調時，會被誤判成餘額不夠
+              const maxApplicable = Math.min(balance + prevApplied, group.finalTotal + prevApplied);
+              const validCredit = Math.min(Math.max(0, Number(creditToUse) || 0), maxApplicable);
+              if (validCredit === prevApplied) return;
+              // ✅ 用差額調整餘額（可能是多折、也可能是把之前折的退回去），而不是每次都當作全新扣款
+              const delta = validCredit - prevApplied;
+              if (delta !== 0) {
+                  await adjustStoreCredit(group.name, -delta, `訂單折抵 (${formatDate(group.date)})`);
               }
-              // 更新訂單上的折抵資訊（第一筆訂單記錄）
-              const firstItem = group.items[0];
-              if (firstItem && !firstItem.id.startsWith('local-') && user) {
+              // 更新訂單上的折抵資訊：用「id 最小」的那筆訂單記錄，跟買家端自助折抵用同一套規則，
+              // 避免賣家和客人各自寫到不同筆訂單、造成折抵金額對不起來
+              const firstItem = [...group.items]
+                  .filter(it => it.id && !String(it.id).startsWith('local-'))
+                  .sort((a, b) => String(a.id).localeCompare(String(b.id)))[0];
+              if (firstItem && user) {
                   await setDoc(
                       doc(db, 'artifacts', appId, 'public', 'data', 'orders', firstItem.id),
                       { creditApplied: validCredit },
@@ -2204,7 +2224,7 @@
                                 placeholder="搜尋客人名字或輸入新客人..."
                                 className="w-full pl-10 pr-24 py-3 bg-[#F5F1EA] rounded-full text-[12px] font-bold outline-none focus:ring-2 ring-[#EDE6DA]"
                             />
-                            {creditSearch.trim() && !storeCredits[creditSearch.trim()] && (
+                            {creditSearch.trim() && !storeCredits[resolveCreditKey(storeCredits, creditSearch.trim())] && (
                                 <button
                                     onClick={() => {
                                         setCreditModal({ show: true, customerName: creditSearch.trim(), mode: 'add' });
